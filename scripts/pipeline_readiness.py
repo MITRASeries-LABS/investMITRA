@@ -11,12 +11,82 @@ import os
 from pipeline_date import IST, resolve_trade_date
 
 
+# This is a deliberately bounded, dated CM archive for the 2027 rollover,
+# not a substitute for the live holiday API. Values are regular-session flags.
+# Sources: NSE CM Market Activity Reports (archive, each dated and nonzero trades),
+# https://www.nseindia.in/all-reports#cr_equity_archives, accessed 2027-01-01.
+# Christmas: NSE/CMTR/71775 (2025-12-12); Saturday mock only: NSE/CMTR/78194
+# (2026-12-24). Sunday is not a regular session. Do not infer earlier dates.
+_ROLLOVER_2026_CM = {
+    date(2026, 12, 24): True,
+    date(2026, 12, 25): False,
+    date(2026, 12, 26): False,
+    date(2026, 12, 27): False,
+    date(2026, 12, 28): True,
+    date(2026, 12, 29): True,
+    date(2026, 12, 30): True,
+    date(2026, 12, 31): True,
+}
+
+# All 19 dates in the NSE/CMTR/78111 (2026-12-22) regular-market holiday
+# circular, including weekend holidays, confirmed in the live CM response.
+# Additional API holidays are honored. Any removal/correction requires review;
+# never treat a truncated current-year response as a complete calendar.
+_CM_2027_REQUIRED = frozenset(date.fromisoformat(value) for value in (
+    '2027-01-26', '2027-03-06', '2027-03-10', '2027-03-22', '2027-03-26',
+    '2027-04-14', '2027-04-15', '2027-04-19', '2027-05-01', '2027-05-17',
+    '2027-06-16', '2027-08-15', '2027-09-04', '2027-10-02', '2027-10-09',
+    '2027-10-29', '2027-10-30', '2027-11-14', '2027-12-25',
+))
+
+
+class ReadinessCalendar:
+    """Require live CM calendar for this year and positive archived session evidence
+    for any date crossed by the year-end lookback. Readiness only, not engine startup.
+    """
+    def __init__(self, today, holidays):
+        self.year = today.year
+        self.holidays = frozenset(holidays)
+        if (any(type(day) is not date for day in self.holidays)
+                or not any(day.year == self.year for day in self.holidays)):
+            raise ValueError('Current-year NSE CM calendar unavailable')
+        if self.year == 2027:
+            if not _CM_2027_REQUIRED.issubset(self.holidays):
+                raise ValueError('Current-year NSE CM calendar incomplete; review CMTR78111')
+            # Do not silently override contradictory newer exchange information.
+            if any(regular and day in self.holidays
+                   for day, regular in _ROLLOVER_2026_CM.items()):
+                raise ValueError('NSE CM calendar conflicts with dated archive')
+
+    def is_regular(self, day):
+        if day.year == self.year:
+            return day.weekday() < 5 and day not in self.holidays
+        if self.year == 2027 and day in _ROLLOVER_2026_CM:
+            return _ROLLOVER_2026_CM[day]
+        raise ValueError(f'NSE CM calendar coverage unavailable for {day}')
+
+
+def load_readiness_calendar(today):
+    # The shared loader is unchanged: a live/parse failure still blocks.
+    from signal_runtime import load_nse_holidays
+    holidays = load_nse_holidays(today, validate_session=False)
+    return ReadinessCalendar(today, holidays)
+
+
+def regular_session(day, calendar):
+    if isinstance(calendar, ReadinessCalendar):
+        return calendar.is_regular(day)
+    # Plain sets remain supported for existing isolated callers/tests. Production
+    # readiness entry points use ReadinessCalendar, not a set merged across years.
+    if day.year not in {d.year for d in calendar}:
+        raise ValueError(f'NSE calendar unavailable for {day.year}')
+    return day.weekday() < 5 and day not in calendar
+
+
 def completed_session(now, holidays):
     target = resolve_trade_date(now=now)
     while True:
-        if target.year not in {d.year for d in holidays}:
-            raise ValueError(f'NSE calendar unavailable for {target.year}')
-        if target.weekday() < 5 and target not in holidays:
+        if regular_session(target, holidays):
             return target
         target -= timedelta(days=1)
 
@@ -24,9 +94,7 @@ def completed_session(now, holidays):
 def recent_sessions(target, holidays, count=5):
     result = []
     while len(result) < count:
-        if target.year not in {d.year for d in holidays}:
-            raise ValueError(f'NSE calendar unavailable for {target.year}')
-        if target.weekday() < 5 and target not in holidays:
+        if regular_session(target, holidays):
             result.append(target)
         target -= timedelta(days=1)
     return sorted(result)
@@ -211,18 +279,21 @@ def main():
         return
     from dotenv import load_dotenv
     load_dotenv('.env.prod')  # CLI on laptop; existing Actions environment wins.
-    from signal_runtime import load_nse_holidays
+    stage = 'live CM calendar and coverage'
     try:
-        holidays = load_nse_holidays(now.date(), validate_session=False)
-        target = args.date or completed_session(now, holidays)
-        if target > completed_session(now, holidays) or target.weekday() >= 5 or target in holidays:
+        holidays = load_readiness_calendar(now.date())
+        stage = 'completed session'
+        expected = completed_session(now, holidays)
+        target = args.date or expected
+        if target > expected or not regular_session(target, holidays):
             raise ValueError('Requested date is not a completed regular NSE session')
+        stage = 'five-session lookback'
         sessions = recent_sessions(target, holidays)
     except Exception as exc:
         # The report job runs even when this job fails. Emit fail-closed outputs
         # rather than leaving it with an empty reason or an unvalidated date.
         # Never include exception text: provider errors can contain private URLs.
-        reason = f'Calendar/session validation failed ({type(exc).__name__}); no recovery started'
+        reason = f'Calendar/session validation failed ({type(exc).__name__}, {stage}); no recovery started'
         output({'date': '', 'ready': 'false', 'recover': 'false',
                 'reason': reason, 'dates': '[]'})
         raise RuntimeError(reason) from None
