@@ -265,6 +265,154 @@ class CalendarAvailabilityTests(unittest.TestCase):
         inspect.assert_not_called()
 
 
+class RolloverCalendarTests(unittest.TestCase):
+    # Independent fixture of the observed 2027 CM holiday-master response.
+    LIVE_2027 = ('26-Jan-2027', '06-Mar-2027', '10-Mar-2027', '22-Mar-2027',
+                 '26-Mar-2027', '14-Apr-2027', '15-Apr-2027', '19-Apr-2027',
+                 '01-May-2027', '17-May-2027', '16-Jun-2027', '15-Aug-2027',
+                 '04-Sep-2027', '02-Oct-2027', '09-Oct-2027', '29-Oct-2027',
+                 '30-Oct-2027', '14-Nov-2027', '25-Dec-2027')
+    EXPECTED = [date(2026, 12, day) for day in (24, 28, 29, 30, 31)]
+    NOW = datetime(2027, 1, 1, 14, 22, tzinfo=IST)
+
+    @staticmethod
+    def session(dates):
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.get.return_value.json.return_value = {
+            'CM': [{'tradingDate': day} for day in dates],
+        }
+        return session
+
+    def calendar(self, dates=None, now=None):
+        session = self.session(self.LIVE_2027 if dates is None else dates)
+        with patch('requests.Session', return_value=session):
+            result = readiness.load_readiness_calendar((now or self.NOW).date())
+        session.get.assert_called_once_with(
+            'https://www.nseindia.com/api/holiday-master?type=trading', timeout=10)
+        session.get.return_value.raise_for_status.assert_called_once_with()
+        return result
+
+    def test_rollover_with_observed_current_year_only_and_both_years(self):
+        for dates in (self.LIVE_2027, self.LIVE_2027 + ('25-Dec-2026',)):
+            with self.subTest(dates=dates):
+                calendar = self.calendar(dates)
+                for hour in (2, 4, 7, 8, 14):
+                    now = self.NOW.replace(hour=hour)
+                    self.assertEqual(readiness.completed_session(now, calendar), self.EXPECTED[-1])
+                    self.assertEqual(readiness.recent_sessions(self.EXPECTED[-1], calendar), self.EXPECTED)
+                self.assertEqual(readiness.completed_session(self.NOW.replace(hour=18), calendar),
+                                 date(2027, 1, 1))
+                self.assertEqual(readiness.recent_sessions(date(2027, 1, 1), calendar),
+                                 self.EXPECTED[1:] + [date(2027, 1, 1)])
+
+    def test_christmas_and_mock_and_sunday_not_regular(self):
+        calendar = self.calendar()
+        for day in (25, 26, 27):
+            self.assertFalse(readiness.regular_session(date(2026, 12, day), calendar))
+        self.assertFalse(readiness.regular_session(date(2027, 1, 26), calendar))
+        self.assertFalse(readiness.regular_session(date(2027, 1, 2), calendar))
+
+    def test_archive_cannot_stand_in_for_an_entire_year_or_long_lookback(self):
+        # Even one live 2026 holiday must not give the entire past year coverage.
+        calendar = self.calendar(self.LIVE_2027 + ('25-Dec-2026',))
+        for target in (date(2026, 12, 23), date(2026, 1, 27), date(2028, 1, 3)):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                readiness.regular_session(target, calendar)
+        with self.assertRaises(ValueError):
+            readiness.recent_sessions(date(2026, 12, 31), calendar, count=6)
+
+    def test_new_api_holiday_is_honored_without_static_fallback(self):
+        calendar = self.calendar(self.LIVE_2027 + ('04-Jan-2027',))
+        self.assertFalse(readiness.regular_session(date(2027, 1, 4), calendar))
+
+    def test_current_year_missing_partial_malformed_or_conflicting_blocks(self):
+        for dates in ((), ('25-Dec-2026',), ('26-Jan-2027',),
+                      self.LIVE_2027[:-1], self.LIVE_2027 + ('bad-date',),
+                      self.LIVE_2027 + ('31-Dec-2026',)):
+            with self.subTest(dates=dates), self.assertRaises(ValueError):
+                self.calendar(dates)
+
+    def test_new_rollover_without_reviewed_historical_archive_blocks(self):
+        now = datetime(2028, 1, 3, 4, tzinfo=IST)
+        calendar = self.calendar(('26-Jan-2028',), now)
+        with self.assertRaises(ValueError):
+            readiness.completed_session(now, calendar)
+
+    def test_live_engine_startup_guard_unchanged(self):
+        from signal_runtime import load_nse_holidays
+        with patch('requests.Session', return_value=self.session(self.LIVE_2027)):
+            with self.assertRaisesRegex(ValueError, 'Previous-year NSE calendar required'):
+                load_nse_holidays(self.NOW.date())
+
+    def test_cli_check_only_reaches_inspection_with_exact_dated_lookback(self):
+        def inspected(target, sessions, mark=False, details=None):
+            self.assertEqual(target, self.EXPECTED[-1])
+            self.assertEqual(sessions, self.EXPECTED)
+            self.assertFalse(mark)
+            details['reason'] = 'fixture validated'
+            return True, []
+        with patch('requests.Session', return_value=self.session(self.LIVE_2027)), \
+                patch.object(readiness, 'datetime') as clock, \
+                patch.object(readiness, 'inspect', side_effect=inspected) as inspect, \
+                patch.object(readiness, 'output') as output, \
+                patch.object(sys, 'argv', ['pipeline_readiness.py', '--check-only']):
+            clock.now.return_value = self.NOW
+            readiness.main()
+        inspect.assert_called_once()
+        self.assertEqual(output.call_args.args[0]['date'], '2026-12-31')
+        self.assertEqual(output.call_args.args[0]['ready'], 'true')
+        self.assertEqual(output.call_args.args[0]['recover'], 'false')
+
+    def test_cli_invalid_date_or_incomplete_api_still_refuses_before_inspection(self):
+        cases = [(self.LIVE_2027, ['--date', value]) for value in (
+            '2026-12-23', '2026-12-24', '2026-12-25', '2026-12-26',
+            '2026-12-27', '2027-01-01')]
+        cases += [(self.LIVE_2027[:-1], []), (('25-Dec-2026',), []),
+                  (self.LIVE_2027 + ('bad-date',), [])]
+        for dates, args in cases:
+            with self.subTest(args=args, dates=dates), \
+                    patch('requests.Session', return_value=self.session(dates)), \
+                    patch.object(readiness, 'datetime') as clock, \
+                    patch.object(readiness, 'inspect') as inspect, \
+                    patch.object(readiness, 'output') as output, \
+                    patch.object(sys, 'argv', ['pipeline_readiness.py', '--mark-ready'] + args):
+                clock.now.return_value = self.NOW
+                with self.assertRaises(RuntimeError):
+                    readiness.main()
+                inspect.assert_not_called()
+                values = output.call_args.args[0]
+                self.assertEqual((values['date'], values['ready'], values['recover']),
+                                 ('', 'false', 'false'))
+
+    def test_readiness_calendar_does_not_turn_failed_data_check_into_ready_or_recovery(self):
+        with patch('requests.Session', return_value=self.session(self.LIVE_2027)), \
+                patch.object(readiness, 'datetime') as clock, \
+                patch.object(readiness, 'inspect', return_value=(False, [self.EXPECTED[-1]])) as inspect, \
+                patch.object(readiness, 'output') as output, \
+                patch.object(sys, 'argv', ['pipeline_readiness.py']):
+            clock.now.return_value = self.NOW
+            with self.assertRaises(RuntimeError):
+                readiness.main()
+        inspect.assert_called_once()
+        values = output.call_args.args[0]
+        self.assertEqual((values['date'], values['ready'], values['recover']),
+                         ('2026-12-31', 'false', 'false'))
+
+    def test_server_check_only_uses_same_validated_sessions_without_running_producers(self):
+        import run_server_pipeline as runner
+        with patch('requests.Session', return_value=self.session(self.LIVE_2027)), \
+                patch.object(runner, 'datetime') as clock, \
+                patch.object(runner, 'prepare') as prepare, \
+                patch.dict(os.environ, {}), \
+                patch.dict(sys.modules, {'pipeline_heartbeat': SimpleNamespace(ping=Mock()),
+                                         'pipeline_readiness_report': SimpleNamespace(main=Mock())}), \
+                patch.object(sys, 'argv', ['run_server_pipeline.py', '--check-only']):
+            clock.now.return_value = self.NOW
+            runner.main()
+        prepare.assert_called_once_with(self.EXPECTED[-1], self.EXPECTED, True)
+
+
 class WorkflowWiringTests(unittest.TestCase):
     def load(self,name):
         return yaml.load((ROOT/'.github/workflows'/name).read_text(encoding='utf-8'),Loader=yaml.BaseLoader)
