@@ -11,8 +11,8 @@ import sys
 import time
 
 from pipeline_date import IST
-from pipeline_readiness import completed_session, recent_sessions, recovery_allowed, inspect
-from signal_runtime import load_nse_holidays
+from pipeline_readiness import (completed_session, recent_sessions, recovery_allowed, inspect,
+                                load_readiness_calendar, regular_session)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -83,13 +83,14 @@ def main():
             print('python', *command)
         return
     now = datetime.now(IST)
-    holidays = load_nse_holidays(now.date(), validate_session=False)
+    holidays = load_readiness_calendar(now.date())
     expected = completed_session(now, holidays)
     target = args.date or expected
-    if target > expected or target.weekday() >= 5 or target in holidays:
+    if target > expected or not regular_session(target, holidays):
         raise ValueError('Target must be a completed regular NSE session')
+    sessions = recent_sessions(target, holidays)
     os.environ['TRADE_DATE'] = str(target)
-    prepare(target, recent_sessions(target, holidays), args.check_only)
+    prepare(target, sessions, args.check_only)
     os.environ.update(READY='true', MORNING=str(args.check_only).lower())
     from pipeline_readiness_report import main as report
     if args.check_only:
